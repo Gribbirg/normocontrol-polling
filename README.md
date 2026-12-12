@@ -1,129 +1,74 @@
-# F5 Господина — поллинг нормоконтроля
+# F5 Господина — thesis review notifications
 
-Опрашивает Google-таблицу нормоконтроля и максимально быстро репортит изменения
-в Telegram: кто, в каком столбце и что именно изменил. **Видит и цвет заливки**
-(зелёная ячейка = успех — главный сигнал в этой таблице), и текст. К каждому
-репорту прикладывается полный дамп таблицы (xlsx, с цветами). Пингует
-ответственных по `@username`.
+English · [Русский](README.ru.md)
 
-Данные тянутся как **xlsx-экспорт** того же публичного линка (`export?format=xlsx`)
-— это единственный бесключевой способ получить цвета ячеек (CSV/gviz отдают только
-текст). Парсинг — на чистой стандартной библиотеке, **API-ключ не нужен**.
+The bot watches a Google Sheet for thesis compliance reviews and reports the student, column and change in Telegram. A manually applied green fill signals a pass, even when the text stays the same. The bot downloads XLSX without a Google API key because CSV and gviz lose cell fills. Conditional formatting may go undetected.
 
-Отслеживаются только первые 9 колонок основной таблицы (A…I); правый блок
-«Антиплагиат» и прочее за её пределами игнорируются (`xlsx.MAX_TRACK_COL`).
+## Setup
 
-Конфиг-driven: любое число подписок (группы и/или конкретные студенты → любой
-чат → пинги любых людей). Менять подписки можно командами бота на лету.
-Зависимостей нет — только стандартная библиотека Python 3.
+Use Python 3 with the standard library's `fcntl` module, for example on Linux. The host needs access to the Telegram Bot API and an XLSX export that works without signing in. There are no third-party packages.
 
-## Структура
+1. Run `cp config/config.example.json config/config.json` from the repository root. Replace the examples in the [template](config/config.example.json) and remove unused subscriptions.
+2. Set `TG_BOT_TOKEN` for the service or supply `bot_token` in the file. The environment takes precedence. Enter `sheet.id` and `sheet.gid` as strings, including `"0"` for a zero gid. The bot selects a worksheet by counting occurrences of subscribed group codes and the optional `sheet.tab_match`. With no markers it picks the first nonempty sheet. Configure `sheet.markers` separately as an array for `/stats`.
+3. Check the layout. Header A must contain `№` and B must start with `ФИО`. Student rows have a number in A, a name in B and a group in C, which can span vertically merged rows. The bot tracks D–I in the main table and ignores the separate plagiarism block from J onward.
+4. For group delivery, add the bot to the group. Get the chat ID (typically `-100…` for a supergroup) with `/pwd` in `bot` or `run` mode, an MTProto client or `getUpdates` while the listener is stopped.
 
-```
-normocontrol-polling/
-├── main.py              точка входа (python3 main.py <команда>)
-├── src/                 исходники
-│   ├── polling.py       цикл: два потока (таблица + команды), single-instance lock
-│   ├── config.py        загрузка/сохранение конфига и атомарное состояние
-│   ├── xlsx.py          загрузка xlsx из Google + разбор (текст + цвет заливки)
-│   ├── diff.py          вычисление изменений (текст и цвет) и матчинг подписок
-│   ├── telegram.py      клиент Telegram Bot API (urllib)
-│   ├── report.py        формирование репорта и отправка с xlsx-дампом
-│   └── commands.py      команды бота (whitelist чатов, правка подписок на лету)
-├── config/
-│   ├── config.example.json   шаблон
-│   ├── config.json           реальный конфиг (в .gitignore)
-│   └── state.json            снапшот таблицы (в .gitignore, создаётся автоматически)
-└── README.md
-```
+## Subscriptions and access
 
-## Хранение данных (переживает падения)
+Each entry in `subscriptions` has a `name`, a destination `chat_id` and routing options.
 
-- `config/config.json` — настройки и подписки. Статичный файл, скрипт его **не трогает**
-  (кроме правок командами бота).
-- `config/state.json` — снапшот таблицы. Пишется **атомарно** (`tmp` + `os.replace`),
-  поэтому падение во время записи не портит данные; при перезапуске состояние
-  подхватывается с диска → дубли-уведомления не уходят.
-- Пути переопределяются через env `CONFIG_PATH` / `STATE_PATH` (для деплоя с
-  персистентным volume).
+- `columns` limits reports to named headers. An empty array allows every tracked column.
+- Either an exact group in `groups` or a name substring in `students` matches, ignoring case. Two empty lists select every student, including after `/unwatch` removes the last target.
+- `mentions` accepts `@username` strings, numeric IDs and objects with `name`, `username` and `id`. The bot prefers usernames and falls back to IDs.
+- With `attach_dump: true` (the default), a report includes **the entire XLSX workbook**, including other tabs and rows outside the filter. Choose recipients accordingly. Allowed chats can still use `/dump` and `/link` when automatic attachments are off.
 
-## Настройка
+The `listeners` list controls incoming commands. Any member of an allowed chat can edit its first subscription. Other chats can only use `/pwd` by default. With `open_registration: true`, `/start` admits chats until `max_listeners` (default 50) is reached. Manual additions are unlimited. With `open_access: true`, every chat can use all commands. Both options default to false.
 
-1. `cp config/config.example.json config/config.json` и заполнить.
-2. Токен бота — в `config.json` (`bot_token`) или через env `TG_BOT_TOKEN`
-   (env приоритетнее; для деплоя храните токен в env/секретах).
+### Bot commands
 
-### Подписка
-
-```jsonc
-{
-  "name": "ГРУППА-XX -> Целевой чат",
-  "groups": ["ГРУППА-XX"],            // коды групп (матч по столбцу «Группа»)
-  "students": [],                     // ИЛИ подстроки ФИО конкретных студентов
-  "columns": [],                      // [] = все столбцы; иначе фильтр по названиям
-  "chat_id": "-1001234567890",        // куда репортить
-  "mentions": [                       // кого пинговать (приоритет — @username)
-    { "name": "Имя Фамилия", "username": "@some_username", "id": 123456789 }
-  ],
-  "attach_dump": true                 // прикладывать ли xlsx-дамп
-}
-```
-
-- `mentions` поддерживает: `"@username"`, число-id, или объект
-  `{name, username, id}`. Пинг идёт по `@username` (надёжно уведомляет);
-  `id` — запасной вариант, если ника нет.
-- Подписка матчит изменение, если его группа в `groups` **или** ФИО содержит
-  одну из `students`. Пусто и то и другое → следит за всем.
-
-### Whitelist чатов (управление через бота)
-
-- `listeners` — список `chat_id`, в которых бот реагирует на команды. Чаты вне
-  списка **полностью игнорируются** (включая `/start`).
-- `open_registration` (по умолчанию `false`): если `true`, новый чат может
-  добавить себя в `listeners` командой `/start`.
-- Команды доступны всем участникам разрешённого чата и правят `config.json` на
-  лету — поток опроса подхватывает изменения (см. «Команды бота»).
-
-### Команды бота
-
-Привязаны к чату, где отправлены (каждый чат правит только свою подписку):
-
-| Команда | Что делает |
+| Command | Effect in the current chat |
 |---|---|
-| `/start` | Зарегистрировать чат как слушателя (если `open_registration`) + справка |
-| `/help` | Справка по командам |
-| `/watch <код\|ФИО>` | Следить за группой (`ГРУППА-01-23`) или студентом (по ФИО) |
-| `/unwatch <код\|ФИО>` | Перестать следить за целью |
-| `/ping <@user\|id>` | Пинговать при изменениях (приоритет — `@username`) |
-| `/unping <@user\|id>` | Убрать пинг |
-| `/list` | Что отслеживается в этом чате |
-| `/stats` | Сводка: антиплагиат, нормоконтроль, допуск, примечания |
-| `/status` | Статус поллинга |
-| `/pwd` | Показать `chat_id` текущего чата |
-| `/dump` | Прислать полный дамп таблицы сейчас (xlsx с цветами) |
-| `/test` | Проверка связи |
-| `/github` | Ссылка на исходный код |
-| `/stop` | Убрать чат из слушателей |
+| `/start` | Register if enabled and show help |
+| `/help` | Show available commands |
+| `/watch` | Add a group code such as `ГРУППА-01-23` or a student name |
+| `/unwatch` | Remove the given group or name |
+| `/ping` | Add an @username or numeric ID to mentions |
+| `/unping` | Remove the given mention |
+| `/list` | Show this chat's subscription |
+| `/stats` | Summarize plagiarism checks, compliance, admission to defense and notes |
+| `/status` | Show polling status |
+| `/pwd` | Show this chat's ID |
+| `/dump` | Send a fresh XLSX copy with colors |
+| `/link` | Link to the spreadsheet |
+| `/test` | Check the bot's response |
+| `/github` | Link to the source |
+| `/stop` | Remove the chat from listeners while keeping its subscription |
 
-## Запуск
+## Run and verify
 
 ```bash
-python3 main.py init     # засеять состояние без уведомлений (первый запуск!)
-python3 main.py test     # проверить доставку во все чаты подписок
-python3 main.py run      # таблица + команды бота (основной режим)
-python3 main.py once     # один проход опроса таблицы — для cron
-python3 main.py bot      # только слушатель команд (без опроса таблицы)
+python3 main.py init     # replace the baseline without sending alerts
+python3 main.py test     # send a message to every subscription chat
+python3 main.py run      # poll the sheet and handle commands
+python3 main.py once     # poll once, suitable for cron
+python3 main.py bot      # handle commands only
 ```
 
-> Первый раз обязательно `init` (или первый `run`/`once` сам засеет состояние
-> без спама), иначе все текущие пометки прилетят как «новые».
->
-> `run`/`bot` берут single-instance lock (`config/.f5gospodina.lock`): второй
-> инстанс не стартует — иначе `getUpdates` конфликтуют (409) и бот тормозит.
+With no snapshot, the first `run` or `once` seeds it silently. Repeating `init` deletes the previous snapshot before fetching the workbook. Use a separate sheet with fictional data and one test chat. Run `init` and check the student count. Manually turn a white cell in D green for a subscribed row without editing the text. Run `once` to receive one report and repeat without edits to confirm silence. A change in J should also produce no alert.
 
-## Деплой
+In `run` mode the bot reloads configuration each cycle and waits `poll_interval` seconds (default 30) between polls. Commands edit `config/config.json`. The bot resumes from `config/state.json` after restart. Both writes use a temporary file and `os.replace`. Set `CONFIG_PATH` and `STATE_PATH` to use persistent storage. Keep both files private and preserve them during upgrades. If Telegram returns `ok=false`, the bot logs the error but can advance the snapshot without retrying delivery.
 
-### systemd (Linux) — основной способ
+## Deployment
+
+Use one command listener per token to avoid Telegram 409 conflicts on `getUpdates`. Both `run` and `bot` lock `.f5gospodina.lock` beside the snapshot. Avoid running `once` or `init` alongside a poller.
+
+### systemd (Linux)
+
+Clone the repository, configure `config/config.json` and save the unit at the indicated path. The service restarts ten seconds after a crash.
+
+```bash
+git clone https://github.com/Gribbirg/normocontrol-polling.git /opt/normocontrol-polling
+```
 
 ```ini
 # /etc/systemd/system/f5-gospodina.service
@@ -142,28 +87,22 @@ RestartSec=10
 WantedBy=multi-user.target
 ```
 
-`Restart=always` = после краша поднимется и продолжит с того же места
-(`state.json` персистентный). Токен и подписки берутся из `config/config.json`
-(можно переопределить токен через env `TG_BOT_TOKEN`).
-
-Развёртывание вручную:
-
 ```bash
-git clone https://github.com/Gribbirg/normocontrol-polling.git /opt/normocontrol-polling
-# положить config/config.json (с токеном) — он gitignored, в репозитории его нет
+sudo systemctl daemon-reload
 sudo systemctl enable --now f5-gospodina
-journalctl -u f5-gospodina -f   # логи
+journalctl -u f5-gospodina -f
 ```
 
-### cron (каждую минуту) — альтернатива без долгого процесса
+### cron
+
+For one poll per minute without a command listener, ensure runs do not overlap and the log is writable.
 
 ```cron
 * * * * * cd /opt/normocontrol-polling && python3 main.py once >> /var/log/f5.log 2>&1
 ```
 
-## Добавить бота в группу
+## Contributing
 
-Чтобы репортить в групповой чат (а не личку), добавьте своего бота
-в группу и укажите её `chat_id` (для супергрупп вида
-`-100…`). Узнать `chat_id`: отправить в чате команду `/pwd`, либо посмотреть
-`getUpdates`, либо через MTProto-клиент.
+Read the [working agreements](AGENTS.md) and [contribution guide](CONTRIBUTING.md). Create a topic branch from `main` and open a pull request targeting `main`. Merge manually after review.
+
+[Architecture](docs/architecture.md) · [Decisions](docs/decisions/README.md) · [Changelog](CHANGELOG.md)
