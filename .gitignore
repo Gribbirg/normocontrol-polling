@@ -16,3 +16,12 @@ __pycache__/
 *.iml
 .DS_Store
 *.swp
+# Local environment and editors
+.env
+.env.*
+!.env.example
+*.log
+Thumbs.db
+.vscode/
+
+config/config.json.tmp
